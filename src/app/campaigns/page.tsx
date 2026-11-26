@@ -51,6 +51,8 @@ import { resolveSubmissionDelayMs, resolveDailySubmissionLimit, countDeliveredTo
 import { countDeliveredLast24h } from '@/lib/services/campaign-24h';
 import { splitPersonName } from '@/lib/lead-name';
 import { classifyFailure } from '@/lib/services/failure-reason';
+import { getCanonicalCampaignCounts, normalizeCanonicalDomain } from '@/lib/services/campaign-counts';
+import { resolveLeadCompanyName } from '@/lib/services/lead-company';
 import { createUniqueCampaignId, formatStoragePressureMessage, persistCampaignDraft, readCampaignDrafts, removeCampaignDrafts, writeCampaignDrafts } from '@/lib/services/campaign-draft-storage';
 import { Bar, BarChart, CartesianGrid, Cell, LabelList, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 
@@ -82,6 +84,8 @@ interface CampaignItem {
   prospectsList?: any[];
   logs?: any[];
   isDryRun?: boolean;
+  // Leads skipped at run time for lack of a Company Name (SKIPPED logs).
+  skippedCount?: number;
 }
 
 const initialCampaignsList: CampaignItem[] = [];
@@ -107,6 +111,9 @@ const TERMINAL_LOG_STATUSES = new Set([
   'BLOCKED_NO_CREDITS',
   'BLOCKED_SUPPRESSED',
   'WORKER_UNAVAILABLE',
+  // Skipped at run time (no Company Name): terminal, never sent, never
+  // failed — so the campaign finishes instead of waiting on it forever.
+  'SKIPPED',
 ]);
 
 
@@ -162,6 +169,11 @@ export default function CampaignsPage() {
   const [selectedProspectDetail, setSelectedProspectDetail] = useState<any | null>(null);
   const [openMenuCampId, setOpenMenuCampId] = useState<string | null>(null);
   const [isStatusGuideOpen, setIsStatusGuideOpen] = useState(false);
+
+  // One-time notice when the runner skips leads without a Company Name
+  // (set by processActiveCampaigns; dismissed with the X). The durable
+  // record is the SKIPPED log entry on the campaign itself.
+  const [launchNotice, setLaunchNotice] = useState<null | { campaignId: string; campaignName: string; skipped: number; websites: string[] }>(null);
 
   // Create Campaign Modal state
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
@@ -389,89 +401,6 @@ export default function CampaignsPage() {
     return `${count} Senders`;
   };
 
-  const normalizeCanonicalDomain = (input: string): string => {
-    if (!input || typeof input !== 'string') return '';
-    let clean = input.trim().toLowerCase();
-    clean = clean.replace(/^https?:\/\//i, '');
-    clean = clean.replace(/\/.*$/, '');
-    clean = clean.replace(/^www[0-9]*\./i, '');
-    clean = clean.replace(/^m\./i, '');
-    return clean.trim();
-  };
-
-  const getCanonicalCampaignCounts = (c: any) => {
-    const prospectsList: any[] = Array.isArray(c.prospectsList) ? c.prospectsList : [];
-    const logs: any[] = Array.isArray(c.logs) ? c.logs : [];
-
-    const totalProspects = prospectsList.length > 0
-      ? prospectsList.length
-      : typeof c.totalLeads === 'number'
-      ? c.totalLeads
-      : typeof c.prospects === 'number'
-      ? c.prospects
-      : Number(c.totalLeads) || Number(c.prospects) || 0;
-
-    if (logs.length === 0) {
-      return {
-        total: totalProspects,
-        sent: typeof c.sentCount === 'number' ? c.sentCount : Number(c.sentCount) || 0,
-        dryRunCompleted: typeof c.dryRunCompletedCount === 'number' ? c.dryRunCompletedCount : Number(c.dryRunCompletedCount) || 0,
-        failed: typeof c.failedCount === 'number' ? c.failedCount : Number(c.failedCount) || 0,
-        noForm: typeof c.noFormCount === 'number' ? c.noFormCount : Number(c.noFormCount) || 0,
-        captcha: typeof c.captchaCount === 'number' ? c.captchaCount : Number(c.captchaCount) || 0,
-        replied: typeof c.repliedCount === 'number' ? c.repliedCount : Number(c.repliedCount) || 0,
-        pending: Math.max(0, totalProspects - (c.sentCount || 0) - (c.failedCount || 0) - (c.noFormCount || 0) - (c.captchaCount || 0)),
-        reachedPercent: totalProspects > 0 ? Math.round(((c.sentCount || 0) / totalProspects) * 100) : 0,
-      };
-    }
-
-    const outcomeMap = new Map<string, string>();
-    const reversedLogs = [...logs].reverse();
-    for (const l of reversedLogs) {
-      if (!l || typeof l !== 'object') continue;
-      const st = String(l.status || l.finalStatus || '').toUpperCase();
-      if (st === 'SCHEDULED') continue;
-
-      const leadKey = l.leadId
-        ? String(l.leadId).trim()
-        : normalizeCanonicalDomain(l.domain || l.url || l.website || '');
-
-      if (!leadKey) continue;
-      outcomeMap.set(leadKey, st);
-    }
-
-    let sent = 0;
-    let dryRunCompleted = 0;
-    let failed = 0;
-    let noForm = 0;
-    let captcha = 0;
-
-    for (const status of outcomeMap.values()) {
-      if (status === 'DELIVERED') sent++;
-      else if (status === 'DRY_RUN_COMPLETED') dryRunCompleted++;
-      else if (status === 'NO-FORM' || status === 'NO_FORM' || status === 'NO_CONTACT_PAGE') noForm++;
-      else if (status === 'REVIEW' || status === 'REVIEW_REQUIRED' || status === 'CAPTCHA_REVIEW' || status === 'CAPTCHA_DETECTED') captcha++;
-      else if (status === 'FAILED' || status === 'SUBMIT_FAILED' || status === 'UNREACHABLE' || status === 'EXECUTION_ERROR') failed++;
-    }
-
-    const canonicalSent = Math.min(totalProspects > 0 ? totalProspects : sent, sent);
-    const pending = Math.max(0, totalProspects - canonicalSent - dryRunCompleted - failed - noForm - captcha);
-    const reachedPercent = totalProspects > 0 ? Math.round((canonicalSent / totalProspects) * 100) : 0;
-    const replied = typeof c.repliedCount === 'number' ? c.repliedCount : Number(c.repliedCount) || 0;
-
-    return {
-      total: totalProspects,
-      sent: canonicalSent,
-      dryRunCompleted,
-      failed,
-      noForm,
-      captcha,
-      replied,
-      pending,
-      reachedPercent,
-    };
-  };
-
   const updateCampaignCanonicalMetrics = (camp: any) => {
     if (!camp || typeof camp !== 'object') return;
     const counts = getCanonicalCampaignCounts(camp);
@@ -480,6 +409,7 @@ export default function CampaignsPage() {
     camp.failedCount = counts.failed;
     camp.noFormCount = counts.noForm;
     camp.captchaCount = counts.captcha;
+    camp.skippedCount = counts.skipped;
     camp.repliedCount = counts.replied;
     camp.reached = counts.sent;
     camp.failed = counts.failed;
@@ -715,11 +645,49 @@ export default function CampaignsPage() {
           // deliberately ignored: parallel batches violated pacing and
           // made per-lead outcomes hard to attribute.
           const uncontactedLeads = leads.filter((l: any) => !isLeadProcessed(l) && !isLeadDeferred(l) && !isLeadInFlight(l));
+
+          // Leads without a Company Name can never send — the process
+          // route requires company_name for every lead. Skip them here
+          // with an honest SKIPPED log (never a 400 FAILED, never a
+          // send) and keep them out of the daily-limit deferral and
+          // the process route entirely. This is the single enforcement
+          // point: it covers editor launches and campaigns resumed
+          // from this page alike.
+          const skippableLeads = uncontactedLeads.filter((l: any) => !resolveLeadCompanyName(l));
+          const sendableLeads = uncontactedLeads.filter((l: any) => resolveLeadCompanyName(l));
+          if (skippableLeads.length > 0) {
+            const skipLogs = skippableLeads.map((l: any) => ({
+              leadId: l.id,
+              domain: resolveLeadWebsite(l) || 'N/A',
+              status: 'SKIPPED',
+              code: 'SKIPPED_MISSING_COMPANY - Lead has no Company Name, so no message was sent for it. Add a Company Name to include it in a future campaign.',
+              time: safeFormatTime(new Date()),
+              timestamp: new Date().toISOString(),
+              companyName: '',
+              successVerification: 'SKIPPED',
+            }));
+            const freshCampsForSkip = readCampaignDrafts(localStorage);
+            const campToSkip = freshCampsForSkip.find((c: any) => c && c.id === rawCamp.id);
+            if (campToSkip) {
+              campToSkip.logs = [...skipLogs, ...(campToSkip.logs || [])];
+              updateCampaignCanonicalMetrics(campToSkip);
+              writeCampaignDrafts(localStorage, freshCampsForSkip);
+              window.dispatchEvent(new CustomEvent('campaigns_updated'));
+              syncCampaignsFromStorage();
+            }
+            setLaunchNotice({
+              campaignId: rawCamp.id,
+              campaignName: rawCamp.name || '',
+              skipped: skippableLeads.length,
+              websites: skippableLeads.map((l: any) => resolveLeadWebsite(l) || (l.domain || '')).filter(Boolean).slice(0, 5),
+            });
+          }
+
           const deliveredToday = countDeliveredToday(logs);
           const dailyLimit = resolveDailySubmissionLimit(rawCamp);
           const delayMs = resolveSubmissionDelayMs(rawCamp);
 
-          if (uncontactedLeads.length > 0) {
+          if (sendableLeads.length > 0) {
             if (deliveredToday >= dailyLimit) {
               // Daily limit reached: defer every remaining lead to
               // tomorrow 00:00 (SCHEDULED logs are non-terminal, so the
@@ -729,9 +697,9 @@ export default function CampaignsPage() {
               const campToDefer = freshCamps.find((c: any) => c && c.id === rawCamp.id);
               if (campToDefer) {
                 const existingLogs: any[] = Array.isArray(campToDefer.logs) ? campToDefer.logs : [];
-                const remainingIds = new Set(uncontactedLeads.map((l: any) => String(l.id)));
+                const remainingIds = new Set(sendableLeads.map((l: any) => String(l.id)));
                 const kept = existingLogs.filter((log: any) => !(log?.leadId && remainingIds.has(String(log.leadId)) && String(log?.status || '').toUpperCase() === 'SCHEDULED'));
-                const deferLogs = uncontactedLeads.map((l: any) => ({
+                const deferLogs = sendableLeads.map((l: any) => ({
                   leadId: l.id,
                   domain: resolveLeadWebsite(l) || 'N/A',
                   status: 'SCHEDULED',
@@ -755,7 +723,7 @@ export default function CampaignsPage() {
               const freshCamp = freshCamps.find((c: any) => c && c.id === rawCamp.id);
               if (freshCamp && freshCamp.status !== 'running' && freshCamp.status !== 'active') continue;
 
-              const nextLead: any = uncontactedLeads[0];
+              const nextLead: any = sendableLeads[0];
               const template = {
                 id: 'tpl-default',
                 subjectTemplate: rawCamp.sequences?.[0]?.subject || 'Partnership Inquiry',
@@ -1044,6 +1012,11 @@ export default function CampaignsPage() {
                   successVerification = 'NOT_FOUND';
                 } else if (finalStatus === 'PENDING') {
                   successVerification = 'NOT_ATTEMPTED';
+                } else if (finalStatus === 'SKIPPED') {
+                  formStatus = 'NOT_CHECKED';
+                  fieldsDetected = 'N/A';
+                  submissionStatus = 'NOT_ATTEMPTED';
+                  successVerification = 'SKIPPED';
                 }
 
                 let websiteStatus: 'Reachable' | 'Unreachable' | 'Not Checked' = 'Not Checked';
@@ -1681,7 +1654,7 @@ export default function CampaignsPage() {
     const totalFailed = filtered.reduce((acc, c) => acc + (c.failed || 0), 0);
     const totalNoForm = filtered.reduce((acc, c) => acc + (c.noContactPage || 0), 0);
     const totalCaptcha = filtered.reduce((acc, c) => acc + (c.captchaBlocked || 0), 0);
-    const totalPending = filtered.reduce((acc, c) => acc + Math.max(0, c.prospects - (c.reached || 0) - (c.dryRunCompleted || 0) - (c.failed || 0) - (c.noContactPage || 0) - (c.captchaBlocked || 0)), 0);
+    const totalPending = filtered.reduce((acc, c) => acc + Math.max(0, c.prospects - (c.reached || 0) - (c.dryRunCompleted || 0) - (c.failed || 0) - (c.noContactPage || 0) - (c.captchaBlocked || 0) - (c.skippedCount || 0)), 0);
     const totalReplied = filtered.reduce((acc, c) => acc + (c.replied || 0), 0);
     const total24h = filtered.reduce((acc, c) => acc + countDeliveredLast24h(c.logs, nowTick), 0);
     return { totalProspects, totalDelivered, totalDryRun, totalFailed, totalNoForm, totalCaptcha, totalPending, totalReplied, total24h };
@@ -1689,6 +1662,17 @@ export default function CampaignsPage() {
 
   return (
     <div className="space-y-4 max-w-7xl mx-auto pb-16 font-sans">
+      {launchNotice && (
+        <div className="flex items-start gap-2 rounded-xl border border-amber-900 bg-amber-950 p-3 text-xs font-semibold text-amber-300">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+          <span className="flex-1">
+            {launchNotice.campaignName ? `${launchNotice.campaignName}: ` : ''}{launchNotice.skipped} prospect{launchNotice.skipped === 1 ? '' : 's'} skipped — no Company Name, so no message was sent for {launchNotice.skipped === 1 ? 'it' : 'them'}{launchNotice.websites.length > 0 ? ` (${launchNotice.websites.join(', ')}${launchNotice.skipped > launchNotice.websites.length ? ', …' : ''})` : ''}. Add a Company Name to include {launchNotice.skipped === 1 ? 'it' : 'them'} in a future campaign.
+          </span>
+          <button type="button" onClick={() => setLaunchNotice(null)} aria-label="Dismiss" className="rounded-lg p-1 text-amber-400 hover:bg-amber-900">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
       {/* 1. Top Filter Bar & Action Controls (Sticky Header Bar) */}
       <div className="sticky top-0 z-20 -mx-4 sm:-mx-5 lg:-mx-6 -mt-4 sm:-mt-5 lg:-mt-6 px-4 sm:px-5 lg:px-6 py-3 bg-zinc-950/95 backdrop-blur-md border-b border-zinc-800/80 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 font-sans">
         {/* Left Filter Dropdowns */}

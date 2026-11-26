@@ -111,6 +111,13 @@ export function classifyFailure(input: FailureInput): FailureClassification {
       action: 'Review this lead manually before any resend.',
     };
   }
+  if (final === 'SKIPPED') {
+    return {
+      reason: 'Skipped — No Company Name',
+      stage: 'Mapping',
+      action: 'Add a Company Name to this lead to include it in a future campaign.',
+    };
+  }
   if (final === 'FAILED' || final === 'SUBMIT_FAILED') {
     if (
       has(

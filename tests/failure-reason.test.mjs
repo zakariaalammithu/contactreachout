@@ -107,4 +107,17 @@ describe('classifyFailure', () => {
     expect(result.reason).not.toBe('Delivered');
     expect(result.reason).toBe('Submission Failed');
   });
+
+  it('classifies a SKIPPED row as skipped (not a failure) with the company-name fix', () => {
+    expect(
+      classifyFailure({
+        finalStatus: 'SKIPPED',
+        code: 'SKIPPED_MISSING_COMPANY - Lead has no Company Name, so no message was sent for it.',
+      }),
+    ).toEqual({
+      reason: 'Skipped — No Company Name',
+      stage: 'Mapping',
+      action: 'Add a Company Name to this lead to include it in a future campaign.',
+    });
+  });
 });

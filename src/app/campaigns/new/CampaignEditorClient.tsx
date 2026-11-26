@@ -10,6 +10,7 @@ import { generateNextUniqueCampaignName } from '@/lib/utils';
 import type { CampaignSequenceStep, Lead, LeadList } from '@/types';
 import { downloadSampleCsv } from '@/lib/services/sample-templates';
 import { findCompanyNameInCustomFields, parseSpreadsheetPreview } from '@/lib/services/import-service';
+import { resolveLeadCompanyName } from '@/lib/services/lead-company';
 import { CANONICAL_DEFAULT_SAFETY_CONFIG, SendingScheduleConfig } from '@/lib/services/processing-controls-service';
 import { MatchDataModal } from '@/components/leads/MatchDataModal';
 import { CampaignMessageEditor } from './CampaignMessageEditor';
@@ -729,13 +730,16 @@ export default function CampaignEditorClient() {
         setIsSaving(false);
         return;
       }
-      // Company Name is required by the process route for every lead: a
-      // campaign whose leads have websites but no company names starts
-      // fine and then fails every lead with a 400, which the report
-      // cannot distinguish from a missing website. Block the start here
-      // instead, with the exact fix (add the Company Name per lead).
-      if (launch && selectedLeads.some((lead) => !normalizeLead(lead).companyName)) {
-        setError('Please add a Company Name for every selected lead before starting.');
+      // Company Name is required by the process route for every lead.
+      // The old behaviour blocked the whole start when any selected
+      // lead lacked one, bouncing the user back to Prospects. Now only
+      // the leads without a Company Name are skipped at run time (the
+      // runner writes a SKIPPED log entry naming the reason, and the
+      // campaign starts with the rest). Only a campaign with NO
+      // launchable lead at all is still blocked here.
+      const launchableLeads = selectedLeads.filter((lead) => resolveLeadCompanyName(lead));
+      if (launch && selectedLeads.length > 0 && launchableLeads.length === 0) {
+        setError('Every selected lead is missing a Company Name. Add a Company Name to at least one lead, or select a different list.');
         setActiveTab('prospects');
         setIsStarting(false);
         setIsSaving(false);
@@ -785,7 +789,7 @@ export default function CampaignEditorClient() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               campaignId: editId || 'new',
-              prospectsCount: selectedLeads.length,
+              prospectsCount: launchableLeads.length,
               aiPersonalizationEnabled,
               dryRun: isDryRun,
             }),
