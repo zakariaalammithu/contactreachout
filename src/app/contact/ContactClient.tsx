@@ -3,6 +3,8 @@
 import { FormEvent, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import Script from 'next/script';
+import { renderRecaptchaWidget, resetRecaptchaWidget } from '@/lib/services/recaptcha-widget';
+import type { GrecaptchaApi } from '@/lib/services/recaptcha-widget';
 import {
   ArrowRight,
   Building2,
@@ -54,20 +56,8 @@ const helpOptions: HelpOption[] = [
 ];
 
 // Minimal shape of the Google reCAPTCHA v2 global used below.
-type RecaptchaGlobal = {
-  render: (
-    container: HTMLElement,
-    parameters: {
-      sitekey: string;
-      callback?: (token: string) => void;
-      'expired-callback'?: () => void;
-    },
-  ) => number;
-  reset: (widgetId?: number) => void;
-};
-
 const getRecaptcha = () =>
-  (window as unknown as { grecaptcha?: RecaptchaGlobal }).grecaptcha;
+  (window as unknown as { grecaptcha?: GrecaptchaApi }).grecaptcha;
 
 export function ContactClient() {
   const [topic, setTopic] = useState<'contact' | 'demo'>('contact');
@@ -93,6 +83,10 @@ export function ContactClient() {
   const recaptchaSiteKey = process.env.NEXT_PUBLIC_RECAPTCHA_SITE_KEY || '';
   const recaptchaContainerRef = useRef<HTMLDivElement>(null);
   const recaptchaWidgetIdRef = useRef<number | null>(null);
+  // Set synchronously when a render is requested: grecaptcha.ready() may
+  // queue the render until the real API loads, and a second effect run
+  // before that must not request a second widget in the same container.
+  const recaptchaRenderRequestedRef = useRef(false);
   const [recaptchaReady, setRecaptchaReady] = useState(false);
   const [recaptchaToken, setRecaptchaToken] = useState('');
 
@@ -103,16 +97,24 @@ export function ContactClient() {
     // forget the widget id so a fresh one renders when the form comes back.
     if (!recaptchaSiteKey || successMessage) {
       recaptchaWidgetIdRef.current = null;
+      recaptchaRenderRequestedRef.current = false;
       return;
     }
     const grecaptcha = getRecaptcha();
-    if (!grecaptcha || !recaptchaContainerRef.current || recaptchaWidgetIdRef.current !== null) {
+    if (!grecaptcha || !recaptchaContainerRef.current || recaptchaRenderRequestedRef.current) {
       return;
     }
-    recaptchaWidgetIdRef.current = grecaptcha.render(recaptchaContainerRef.current, {
-      sitekey: recaptchaSiteKey,
-      callback: (token: string) => setRecaptchaToken(token),
-      'expired-callback': () => setRecaptchaToken(''),
+    recaptchaRenderRequestedRef.current = true;
+    // Never call grecaptcha.render() directly: the api.js loader only
+    // defines grecaptcha.ready, and render arrives later with the real
+    // implementation — a direct call throws and crashes the page
+    // (2026-11-26). The helper goes through ready() and guards the rest.
+    renderRecaptchaWidget(grecaptcha, recaptchaContainerRef.current, recaptchaSiteKey, {
+      onToken: (token: string) => setRecaptchaToken(token),
+      onExpired: () => setRecaptchaToken(''),
+      onRendered: (id: number) => {
+        recaptchaWidgetIdRef.current = id;
+      },
     });
   }, [recaptchaSiteKey, recaptchaReady, successMessage]);
 
@@ -231,9 +233,7 @@ export function ContactClient() {
         // The success view unmounts the form; clear the spent token so a
         // fresh solve is required for the next message.
         setRecaptchaToken('');
-        if (recaptchaWidgetIdRef.current !== null) {
-          getRecaptcha()?.reset(recaptchaWidgetIdRef.current);
-        }
+        resetRecaptchaWidget(getRecaptcha(), recaptchaWidgetIdRef.current);
       } else {
         setServerError(payload.error || 'Your message could not be sent right now. Please try again or email us directly.');
       }
