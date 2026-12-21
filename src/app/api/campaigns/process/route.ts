@@ -11,6 +11,7 @@ import { ensureCampaignReplyLink } from '@/lib/services/campaign-reply-link';
 import { getSendingAccess } from '@/lib/services/subscription-service';
 import { resolveAccountIdentity } from '@/lib/services/profile-contact-service';
 import { isSendingPaused } from '@/lib/services/killswitch';
+import { submissionRequestDedupe } from '@/lib/services/submission-request-dedupe';
 
 export async function POST(req: NextRequest) {
   try {
@@ -61,11 +62,49 @@ export async function POST(req: NextRequest) {
     const isDryRun = envMode === 'disabled' ? true : campaignDryRun;
     const runtimeMode: 'live' | 'test' | 'disabled' = envMode === 'disabled' ? 'disabled' : (isDryRun ? 'test' : 'live');
 
+    // Server-side duplicate-request guard (live mode only — dry runs
+    // never touch a real form or credits, so deduping them only slows
+    // down testing). Checked and marked in flight in one synchronous
+    // step (no await between them) so two near-simultaneous requests
+    // for the same lead cannot both slip past this check.
+    const dedupeKey = submissionRequestDedupe.key(campaignId, lead.id);
+    if (!isDryRun) {
+      const existingAttempt = submissionRequestDedupe.check(dedupeKey);
+      if (existingAttempt) {
+        if (existingAttempt.status === 'done' && existingAttempt.responseBody) {
+          return NextResponse.json(existingAttempt.responseBody as any);
+        }
+        // in_flight: an identical request for this lead is already
+        // running on this server instance (most likely a page refresh
+        // or a client-side retry). Suppress this attempt instead of
+        // submitting to the same contact form twice.
+        return NextResponse.json({
+          success: true,
+          duplicateRequestSuppressed: true,
+          telemetry: {
+            leadId: lead.id,
+            companyName: lead.company_name,
+            domain: lead.website.replace(/^https?:\/\//, '').split('/')[0],
+            url: lead.website,
+            status: 'REVIEW',
+            code: 'DUPLICATE_REQUEST_IN_FLIGHT - An identical request for this lead is already being processed on this server (likely a page refresh or network retry); this attempt was suppressed instead of submitting to the form twice.',
+            time: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+            isDryRun,
+          },
+        });
+      }
+      submissionRequestDedupe.markInFlight(dedupeKey);
+    }
+
     // 0. Emergency killswitch (live mode only): when an admin has paused
     // sending, defer the lead like an out-of-window schedule instead of
     // failing it — the client runner treats SCHEDULED as non-terminal
     // and retries later. Dry-run previews do not send, so they pass.
     if (!isDryRun && isSendingPaused()) {
+      // Never reached the pipeline — release so the next tick's retry
+      // (SCHEDULED is non-terminal on the client) is re-evaluated fresh
+      // instead of being blocked or stale-replayed by the dedupe guard.
+      submissionRequestDedupe.release(dedupeKey);
       return NextResponse.json({
         success: true,
         status: 'SCHEDULED',
@@ -88,6 +127,7 @@ export async function POST(req: NextRequest) {
     // 1. Server-Side Sending Schedule Enforcement
     const scheduleCheck = validateSendingSchedule(options.schedule, lead.location || lead.country || lead.city);
     if (!scheduleCheck.isWithinWindow) {
+      submissionRequestDedupe.release(dedupeKey);
       return NextResponse.json({
         success: true,
         status: 'SCHEDULED',
@@ -115,6 +155,7 @@ export async function POST(req: NextRequest) {
       // Dry runs are previews — no delivery, no credits — so they pass.
       const access = await getSendingAccess(userId);
       if (access.blocked) {
+        submissionRequestDedupe.release(dedupeKey);
         return NextResponse.json(
           {
             error: access.reason,
@@ -126,6 +167,7 @@ export async function POST(req: NextRequest) {
       }
       const wallet = await CreditWalletService.getWalletForServer(userId);
       if (wallet.totalCreditsAvailable < 1) {
+        submissionRequestDedupe.release(dedupeKey);
         return NextResponse.json(
           {
             error: 'Credit balance exhausted. You have 0 credits available to process live submissions.',
@@ -406,14 +448,27 @@ export async function POST(req: NextRequest) {
       isDryRun,
     };
 
-    return NextResponse.json({
+    const responseBody = {
       success: true,
       telemetry: telemetryLog,
       pipelineResult: result,
       creditDeduction,
       wallet: updatedWallet,
-    });
+    };
+    // Cache the final outcome: a near-duplicate request within the TTL
+    // window (e.g. a client retry racing this response) replays this
+    // exact result instead of running the pipeline — and the credit
+    // deduction above — a second time.
+    if (!isDryRun) submissionRequestDedupe.markDone(dedupeKey, responseBody);
+    return NextResponse.json(responseBody);
   } catch (err: any) {
+    // Deliberately NOT released here: the pipeline may have already
+    // reached the external form before this exception (a timeout, a
+    // worker crash), so a retry within the TTL window is held as
+    // "in flight" rather than guessing it is safe to try again —
+    // consistent with the client runner's own catch-block policy of
+    // never blindly retrying an uncertain outcome. It self-expires
+    // after SubmissionRequestDedupe's TTL (2 minutes).
     return NextResponse.json(
       { error: err.message || 'Internal error processing campaign lead submission' },
       { status: 500 }
