@@ -11,6 +11,30 @@ export interface RawImportRow {
   [header: string]: any;
 }
 
+/**
+ * Identity key for duplicate-lead detection. A domain is a company
+ * identifier, not a contact identifier — using it bare rejected every
+ * second real contact at the same company as a "duplicate" even when
+ * the file (or a previous import) genuinely listed two different
+ * people there (2026-12-21 fix). Combine it with an email or name so
+ * only a genuine repeat of the SAME contact at the SAME domain is
+ * flagged; a row with neither an email nor a name falls back to domain
+ * alone (nothing left to tell contacts apart).
+ */
+export function buildLeadDedupeKey(
+  domain: string | undefined | null,
+  email?: string | null,
+  firstName?: string | null,
+  lastName?: string | null
+): string {
+  const normalizedDomain = String(domain || '').trim().toLowerCase();
+  if (!normalizedDomain) return '';
+  const emailKey = String(email || '').trim().toLowerCase();
+  const nameKey = `${String(firstName || '').trim()} ${String(lastName || '').trim()}`.trim().toLowerCase();
+  const contactKey = emailKey || nameKey;
+  return contactKey ? `${normalizedDomain}::${contactKey}` : normalizedDomain;
+}
+
 export interface NormalizedLead {
   firstName?: string;
   lastName?: string;
@@ -595,13 +619,16 @@ export function processImportRows(
     const { normalizedUrl, domain, isValid: isUrlValid } = normalizeWebsiteUrl(String(rawWebsite || ''));
     if (rawWebsite && (!isUrlValid || !domain)) errors.push(`Invalid website URL format: "${rawWebsite || ''}"`);
 
-    // Deduplication check
+    // Deduplication check: keyed by domain + contact identity (email or
+    // name), not domain alone — two different people at the same
+    // company are two different leads, not a duplicate.
     if (domain) {
-      if (seenDomainsInFile.has(domain) || domainSet.has(domain)) {
+      const dedupeKey = buildLeadDedupeKey(domain, rawEmail, rawFirstName, rawLastName);
+      if (seenDomainsInFile.has(dedupeKey) || domainSet.has(dedupeKey)) {
         duplicateWebsitesCount++;
         errors.push(`Duplicate domain: "${domain}"`);
       } else {
-        seenDomainsInFile.add(domain);
+        seenDomainsInFile.add(dedupeKey);
       }
     }
 

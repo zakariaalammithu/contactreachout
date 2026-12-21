@@ -4,7 +4,7 @@ import React, { useState, useEffect } from 'react';
 import { FileSpreadsheet, X, Check, Save } from 'lucide-react';
 import { normalizeOptionalNumericField, suggestColumnMappings, processImportRows, validateRequiredImportMappings, buildImportSummary } from '@/lib/services/import-service';
 import { findActiveLeadListNameConflict, generateUniqueLeadListName, normalizeLeadListName, StoredLeadList } from '@/lib/services/lead-list-service';
-import { getExistingLeadDomains } from '@/lib/services/lead-dedupe';
+import { getExistingLeadDedupeKeys } from '@/lib/services/lead-dedupe';
 
 
 export interface MatchDataModalProps {
@@ -239,8 +239,8 @@ export function MatchDataModal({
       // Dedupe against domains already saved from a previous import, not
       // just within this file — otherwise re-importing the same list (or
       // an overlapping one) silently doubled the lead count.
-      const existingDomains = typeof window !== 'undefined' ? getExistingLeadDomains(localStorage) : new Set<string>();
-      const result = processImportRows(rowsToProcess, mappingObj, existingDomains);
+      const existingKeys = typeof window !== 'undefined' ? getExistingLeadDedupeKeys(localStorage) : new Set<string>();
+      const result = processImportRows(rowsToProcess, mappingObj, existingKeys);
 
       // Zero valid leads must import NOTHING. Previously the code fell
       // through to the raw unmapped rows, importing unvalidated data

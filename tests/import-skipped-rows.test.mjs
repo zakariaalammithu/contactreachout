@@ -24,7 +24,11 @@ describe('import skipped rows', () => {
       [
         row('Joushua', 'ATA Engineering', 'http://www.ata-e.com'),
         row('NoDot', 'No Dot Co', 'nodot'),
-        row('Dup', 'ATA Engineering', 'ata-e.com'),
+        // Same contact ("Joushua") re-appearing at the same domain in a
+        // different URL format — a genuine duplicate, unlike a second,
+        // different named contact at the same company (see the
+        // dedicated test below).
+        row('Joushua', 'ATA Engineering', 'ata-e.com'),
         row('Slash', 'Slash Co', 'N/A'),
         row('Plain', 'Plain Co', 'example'),
       ],
@@ -48,7 +52,7 @@ describe('import skipped rows', () => {
       [
         row('Joushua', 'ATA Engineering', 'http://www.ata-e.com'),
         row('NoDot', 'No Dot Co', 'nodot'),
-        row('Dup', 'ATA Engineering', 'ata-e.com'),
+        row('Joushua', 'ATA Engineering', 'ata-e.com'),
         row('Slash', 'Slash Co', 'N/A'),
         row('Plain', 'Plain Co', 'example'),
       ],
@@ -81,17 +85,63 @@ describe('import skipped rows', () => {
     expect(result.skippedRows).toHaveLength(0);
   });
 
-  it('duplicate detection is domain-based, ignoring www and case', () => {
+  it('duplicate detection normalizes the domain (ignoring www and case) for the same contact', () => {
     const result = processImportRows(
       [
         row('A', 'Alpha Co', 'http://www.alpha.com'),
-        row('B', 'Alpha Co', 'WWW.ALPHA.COM'),
+        row('A', 'Alpha Co', 'WWW.ALPHA.COM'),
       ],
       MAPPING,
     );
     expect(result.validLeads).toHaveLength(1);
     expect(result.duplicateWebsitesCount).toBe(1);
     expect(result.skippedRows[0].reasons.join(' ')).toContain('Duplicate domain');
+  });
+
+  it('does NOT drop a second, different contact at the same domain (2026-12-21 fix)', () => {
+    const result = processImportRows(
+      [
+        row('A', 'Alpha Co', 'alpha.com'),
+        row('B', 'Alpha Co', 'alpha.com'),
+      ],
+      MAPPING,
+    );
+    expect(result.validLeads).toHaveLength(2);
+    expect(result.duplicateWebsitesCount).toBe(0);
+    expect(result.skippedRows).toHaveLength(0);
+  });
+
+  it('still flags a genuine duplicate contact by email even if the name column differs', () => {
+    const rowWithEmail = (first, company, website, email) => ({
+      'First Name': first, 'Last Name': '', Company: company, Website: website, Email: email,
+    });
+    const result = processImportRows(
+      [
+        rowWithEmail('Jane', 'Alpha Co', 'alpha.com', 'jane@alpha.com'),
+        rowWithEmail('J.', 'Alpha Co', 'alpha.com', 'Jane@Alpha.com'),
+      ],
+      MAPPING,
+    );
+    expect(result.validLeads).toHaveLength(1);
+    expect(result.duplicateWebsitesCount).toBe(1);
+  });
+
+  it('respects existingDomains as dedupe keys too: same contact blocked, different contact allowed', () => {
+    const blockedByPriorImport = processImportRows(
+      [row('A', 'Alpha Co', 'alpha.com')],
+      MAPPING,
+      new Set(['alpha.com::a']),
+    );
+    expect(blockedByPriorImport.validLeads).toHaveLength(0);
+    expect(blockedByPriorImport.duplicateWebsitesCount).toBe(1);
+
+    const allowedDifferentContact = processImportRows(
+      [row('B', 'Alpha Co', 'alpha.com')],
+      MAPPING,
+      new Set(['alpha.com::a']),
+    );
+    expect(allowedDifferentContact.validLeads).toHaveLength(1);
+    expect(allowedDifferentContact.duplicateWebsitesCount).toBe(0);
   });
 
   it('a row with a valid website but no company is dropped and named (2026-11-18)', () => {
