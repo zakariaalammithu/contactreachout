@@ -37,6 +37,7 @@ import {
 } from '@/lib/services/import-service';
 import { generateUniqueLeadListName } from '@/lib/services/lead-list-service';
 import { parseBulkWebsites, matchesLeadDetails, matchesBulkDomains, countLeadsForList, pruneEmptyLists } from '@/lib/services/lead-filter-utils';
+import { getExistingLeadDedupeKeys } from '@/lib/services/lead-dedupe';
 
 
 export default function LeadsPage() {
@@ -108,10 +109,12 @@ export default function LeadsPage() {
       );
 
 
-      const importResult = processImportRows(preview.rawRows, suggestedMapping as any, {
-        sourceFileName: fileName,
-        listName: listName,
-      } as any);
+      // This 3rd argument was previously { sourceFileName, listName } —
+      // never a Set, so processImportRows() silently fell back to an
+      // empty set and this quick-upload path never deduped against
+      // already-imported leads at all (2026-12-21 fix).
+      const existingKeys = typeof window !== 'undefined' ? getExistingLeadDedupeKeys(localStorage) : new Set<string>();
+      const importResult = processImportRows(preview.rawRows, suggestedMapping as any, existingKeys);
 
       // One id for the whole upload, generated BEFORE the leads so the
       // leads' listId matches the list object (previously the leads

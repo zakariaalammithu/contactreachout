@@ -39,7 +39,9 @@ export interface CampaignSafetyPacingConfig {
 }
 
 export const CANONICAL_DEFAULT_SAFETY_CONFIG: CampaignSafetyPacingConfig = {
-  isDryRun: false,
+  // Default ON: a brand-new campaign must be explicitly switched to live
+  // sending by the user, rather than starting in live mode by default.
+  isDryRun: true,
   rateLimitPerMinute: 10,
   maxConcurrency: 5,
   submissionDelaySeconds: 5,

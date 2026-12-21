@@ -47,9 +47,11 @@ import { generateCampaignPDFReport } from '@/lib/services/pdf-report-service';
 import { CreditWalletService } from '@/lib/services/credit-wallet-service';
 import { SendingProgressCard } from './SendingProgressCard';
 import { sendingDaysToWeekdays } from '@/lib/services/sending-estimate';
-import { resolveSubmissionDelayMs, resolveDailySubmissionLimit, countDeliveredToday, nextDayMidnightISO, isDelayElapsed } from '@/lib/services/campaign-runner-policy';
+import { resolveSubmissionDelayMs, resolveDailySubmissionLimit, countDeliveredToday, nextDayMidnightISO, isDelayElapsed, isDuplicatePreventionEnabled, collectCrossCampaignDeliveredDomains, countConsecutiveFailuresAtHead, resolvePauseAfterConsecutiveFailuresThreshold, isStopOnSecurityChallengeEnabled, resolveRateLimitPerMinute, countAttemptsInLastMinute } from '@/lib/services/campaign-runner-policy';
 import { countDeliveredLast24h } from '@/lib/services/campaign-24h';
 import { splitPersonName } from '@/lib/lead-name';
+import { mergeLeadPersonalizationFields } from '@/lib/services/lead-personalization-fields';
+import { withCampaignSendLock } from '@/lib/services/campaign-tab-lock';
 import { classifyFailure } from '@/lib/services/failure-reason';
 import { getCanonicalCampaignCounts, normalizeCanonicalDomain } from '@/lib/services/campaign-counts';
 import { resolveLeadCompanyName } from '@/lib/services/lead-company';
@@ -646,6 +648,44 @@ export default function CampaignsPage() {
           // made per-lead outcomes hard to attribute.
           const uncontactedLeads = leads.filter((l: any) => !isLeadProcessed(l) && !isLeadDeferred(l) && !isLeadInFlight(l));
 
+          // isLeadProcessed() above already blocks a second lead at a
+          // domain this campaign already logged a terminal outcome for
+          // (processedLeadWebsites) — correct, since sending to it again
+          // would be a duplicate submission. But that block was silent:
+          // the lead just vanished from the list with no log entry, so
+          // a different contact at the same domain (now legitimately
+          // possible to import, see lead-dedupe.ts) looked unexplained.
+          // Make it visible with the same SKIPPED pattern used below for
+          // cross-campaign duplicates, without changing what gets sent.
+          const withinCampaignDuplicateLeads = leads.filter((l: any) => {
+            if (!l || typeof l !== 'object') return false;
+            if (l.id && processedLeadIds.has(String(l.id).trim())) return false;
+            if (isLeadDeferred(l) || isLeadInFlight(l)) return false;
+            const web = normalizeCanonicalDomain(resolveLeadWebsite(l));
+            return Boolean(web) && processedLeadWebsites.has(web);
+          });
+          if (withinCampaignDuplicateLeads.length > 0) {
+            const dupLogs = withinCampaignDuplicateLeads.map((l: any) => ({
+              leadId: l.id,
+              domain: resolveLeadWebsite(l) || 'N/A',
+              status: 'SKIPPED',
+              code: 'SKIPPED_DUPLICATE_DOMAIN - Another lead at this domain was already contacted in this campaign; skipped to avoid a second submission to the same website.',
+              time: safeFormatTime(new Date()),
+              timestamp: new Date().toISOString(),
+              companyName: resolveLeadCompanyName(l) || '',
+              successVerification: 'SKIPPED',
+            }));
+            const freshCampsForWithinDup = readCampaignDrafts(localStorage);
+            const campToWithinDup = freshCampsForWithinDup.find((c: any) => c && c.id === rawCamp.id);
+            if (campToWithinDup) {
+              campToWithinDup.logs = [...dupLogs, ...(campToWithinDup.logs || [])];
+              updateCampaignCanonicalMetrics(campToWithinDup);
+              writeCampaignDrafts(localStorage, freshCampsForWithinDup);
+              window.dispatchEvent(new CustomEvent('campaigns_updated'));
+              syncCampaignsFromStorage();
+            }
+          }
+
           // Leads without a Company Name can never send — the process
           // route requires company_name for every lead. Skip them here
           // with an honest SKIPPED log (never a 400 FAILED, never a
@@ -654,7 +694,56 @@ export default function CampaignsPage() {
           // point: it covers editor launches and campaigns resumed
           // from this page alike.
           const skippableLeads = uncontactedLeads.filter((l: any) => !resolveLeadCompanyName(l));
-          const sendableLeads = uncontactedLeads.filter((l: any) => resolveLeadCompanyName(l));
+          const companyNamedLeads = uncontactedLeads.filter((l: any) => resolveLeadCompanyName(l));
+
+          // preventDuplicateSubmissions (on by default): the per-lead
+          // dedupe above only ever looked at THIS campaign's own logs,
+          // so a second campaign with an overlapping lead list could
+          // still re-send to a domain this account already delivered
+          // to. Skip those here too, with an honest SKIPPED log.
+          //
+          // Re-read campaign drafts fresh here instead of reusing the
+          // outer userCamps snapshot (taken once before this for loop
+          // started): campaigns in this loop are processed sequentially,
+          // so if an earlier campaign in THIS SAME tick just delivered to
+          // a domain, that write only ever reached localStorage — never
+          // the in-memory userCamps array still being iterated. Without
+          // this fresh read, the next campaign's duplicate check would be
+          // blind to a delivery that happened moments earlier in the same
+          // pass (2026-12-21 fix — see the Final Safety Audit, Finding 1).
+          const duplicatePreventionOn = isDuplicatePreventionEnabled(rawCamp);
+          const crossCampaignDeliveredDomains = duplicatePreventionOn
+            ? collectCrossCampaignDeliveredDomains(readCampaignDrafts(localStorage), rawCamp.id)
+            : new Set<string>();
+          const alreadyDeliveredElsewhereLeads = duplicatePreventionOn
+            ? companyNamedLeads.filter((l: any) => crossCampaignDeliveredDomains.has(normalizeCanonicalDomain(resolveLeadWebsite(l))))
+            : [];
+          const sendableLeads = duplicatePreventionOn
+            ? companyNamedLeads.filter((l: any) => !crossCampaignDeliveredDomains.has(normalizeCanonicalDomain(resolveLeadWebsite(l))))
+            : companyNamedLeads;
+
+          if (alreadyDeliveredElsewhereLeads.length > 0) {
+            const dupLogs = alreadyDeliveredElsewhereLeads.map((l: any) => ({
+              leadId: l.id,
+              domain: resolveLeadWebsite(l) || 'N/A',
+              status: 'SKIPPED',
+              code: 'SKIPPED_DUPLICATE_DOMAIN - This company already received a delivered message from another campaign on this account, and Prevent Duplicate Submissions is on.',
+              time: safeFormatTime(new Date()),
+              timestamp: new Date().toISOString(),
+              companyName: resolveLeadCompanyName(l) || '',
+              successVerification: 'SKIPPED',
+            }));
+            const freshCampsForDup = readCampaignDrafts(localStorage);
+            const campToDup = freshCampsForDup.find((c: any) => c && c.id === rawCamp.id);
+            if (campToDup) {
+              campToDup.logs = [...dupLogs, ...(campToDup.logs || [])];
+              updateCampaignCanonicalMetrics(campToDup);
+              writeCampaignDrafts(localStorage, freshCampsForDup);
+              window.dispatchEvent(new CustomEvent('campaigns_updated'));
+              syncCampaignsFromStorage();
+            }
+          }
+
           if (skippableLeads.length > 0) {
             const skipLogs = skippableLeads.map((l: any) => ({
               leadId: l.id,
@@ -686,9 +775,26 @@ export default function CampaignsPage() {
           const deliveredToday = countDeliveredToday(logs);
           const dailyLimit = resolveDailySubmissionLimit(rawCamp);
           const delayMs = resolveSubmissionDelayMs(rawCamp);
+          const pauseFailureThreshold = resolvePauseAfterConsecutiveFailuresThreshold(rawCamp);
+          const consecutiveFailures = pauseFailureThreshold > 0 ? countConsecutiveFailuresAtHead(logs) : 0;
+          const rateLimitPerMinute = resolveRateLimitPerMinute(rawCamp);
+          const isRateLimited = rateLimitPerMinute > 0 && countAttemptsInLastMinute(logs) >= rateLimitPerMinute;
 
           if (sendableLeads.length > 0) {
-            if (deliveredToday >= dailyLimit) {
+            if (pauseFailureThreshold > 0 && consecutiveFailures >= pauseFailureThreshold) {
+              // pauseAfterConsecutiveFailures: stop sending (leads stay
+              // untouched, ready to resume) instead of grinding through
+              // the rest of the list against what is likely a broken
+              // target site, a dead template, or an outage.
+              const freshCampsForPause = readCampaignDrafts(localStorage);
+              const campToPause = freshCampsForPause.find((c: any) => c && c.id === rawCamp.id);
+              if (campToPause && (campToPause.status === 'running' || campToPause.status === 'active')) {
+                campToPause.status = 'paused';
+                writeCampaignDrafts(localStorage, freshCampsForPause);
+                window.dispatchEvent(new CustomEvent('campaigns_updated'));
+                syncCampaignsFromStorage();
+              }
+            } else if (deliveredToday >= dailyLimit) {
               // Daily limit reached: defer every remaining lead to
               // tomorrow 00:00 (SCHEDULED logs are non-terminal, so the
               // leads resume automatically and are not lost).
@@ -713,17 +819,58 @@ export default function CampaignsPage() {
                 window.dispatchEvent(new CustomEvent('campaigns_updated'));
                 syncCampaignsFromStorage();
               }
-            } else if (!isDelayElapsed(lastSubmissionAtByCampaign.get(rawCamp.id), delayMs)) {
+            } else if (!isDelayElapsed(lastSubmissionAtByCampaign.get(rawCamp.id), delayMs) || isRateLimited) {
               // Configured delay has not elapsed since this campaign's
-              // last attempt; the 2s watchdog retries this pass later.
+              // last attempt, or rateLimitPerMinute's independent cap on
+              // attempts-per-60s is currently hit; the 2s watchdog
+              // retries this pass later in either case. No log entry —
+              // this is a short, self-clearing wait, unlike the daily
+              // limit above.
             } else {
+              // Wrapped in a cross-tab lock: two tabs running this same
+              // interval must never both read sendableLeads[0] for this
+              // campaign and submit it twice. A tab that cannot acquire
+              // the lock skips this campaign for this tick — the 2s
+              // watchdog retries on the next tick, so nothing is lost.
+              await withCampaignSendLock(rawCamp.id, async () => {
               // Fresh pause check: a pause clicked mid-pass must stop
               // the very next lead, not just the next pass.
               const freshCamps = readCampaignDrafts(localStorage);
               const freshCamp = freshCamps.find((c: any) => c && c.id === rawCamp.id);
-              if (freshCamp && freshCamp.status !== 'running' && freshCamp.status !== 'active') continue;
+              if (freshCamp && freshCamp.status !== 'running' && freshCamp.status !== 'active') return;
 
               const nextLead: any = sendableLeads[0];
+
+              // Last-moment duplicate check, as close to the real fetch as
+              // possible: sendableLeads was computed slightly earlier in
+              // this same campaign's pass, so re-verify against the same
+              // freshCamps read just taken above — this catches a delivery
+              // written by another campaign or another tab in that short
+              // window, which the earlier sendableLeads computation could
+              // not have seen (Final Safety Audit, Finding 1).
+              if (duplicatePreventionOn) {
+                const latestCrossCampaignDeliveredDomains = collectCrossCampaignDeliveredDomains(freshCamps, rawCamp.id);
+                const nextLeadDomain = normalizeCanonicalDomain(resolveLeadWebsite(nextLead));
+                if (nextLeadDomain && latestCrossCampaignDeliveredDomains.has(nextLeadDomain)) {
+                  if (freshCamp) {
+                    freshCamp.logs = [{
+                      leadId: nextLead.id,
+                      domain: resolveLeadWebsite(nextLead) || 'N/A',
+                      status: 'SKIPPED',
+                      code: 'SKIPPED_DUPLICATE_DOMAIN - This company was delivered a message from another campaign moments ago (same processing pass); skipped to avoid a second submission to the same website.',
+                      time: safeFormatTime(new Date()),
+                      timestamp: new Date().toISOString(),
+                      companyName: resolveLeadCompanyName(nextLead) || '',
+                      successVerification: 'SKIPPED',
+                    }, ...(freshCamp.logs || [])];
+                    updateCampaignCanonicalMetrics(freshCamp);
+                    writeCampaignDrafts(localStorage, freshCamps);
+                    window.dispatchEvent(new CustomEvent('campaigns_updated'));
+                    syncCampaignsFromStorage();
+                  }
+                  return;
+                }
+              }
               const template = {
                 id: 'tpl-default',
                 subjectTemplate: rawCamp.sequences?.[0]?.subject || 'Partnership Inquiry',
@@ -761,9 +908,19 @@ export default function CampaignsPage() {
                       email: nextLead.email || '',
                       phone: nextLead.phone || '',
                       whatsApp: nextLead.whatsApp || nextLead.whatsapp || '',
-                      custom_fields: nextLead.custom_fields || nextLead.customFields || {},
+                      industry: nextLead.industry || '',
+                      state: nextLead.state || '',
                       country: nextLead.country || '',
                       city: nextLead.city || '',
+                      // Imported leads carry title, both LinkedIn URLs and
+                      // the 4 AI personalization columns as first-class
+                      // fields (import-service.ts NormalizedLead), not
+                      // inside custom_fields. The orchestrator's
+                      // leadContext only forwards custom_fields to the
+                      // template engine, so merge them in here — without
+                      // this, {{pitch}}/{{cta}}/{{personalizedOpeningLine}}
+                      // etc. always rendered blank.
+                      custom_fields: mergeLeadPersonalizationFields(nextLead),
                     },
                     template,
                     options: {
@@ -831,6 +988,13 @@ export default function CampaignsPage() {
                           ];
                         } else {
                           campToUpdate.logs = [data.telemetry, ...(campToUpdate.logs || [])];
+                          // stopOnSecurityChallenge: a CAPTCHA/anti-bot
+                          // hold must never be retried automatically or
+                          // bypassed — pause so a human reviews it,
+                          // rather than silently grinding on.
+                          if (data.telemetry.isCaptchaChallenge && isStopOnSecurityChallengeEnabled(rawCamp)) {
+                            campToUpdate.status = 'paused';
+                          }
                         }
                         updateCampaignCanonicalMetrics(campToUpdate);
                       }
@@ -897,6 +1061,7 @@ export default function CampaignsPage() {
                   void processActiveCampaigns();
                 }, 50);
               }
+              });
             }
           } else if (leads.length > 0) {
             const allDone = leads.every((l: any) => isLeadProcessed(l));
