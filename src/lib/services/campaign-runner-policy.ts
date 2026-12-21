@@ -52,3 +52,49 @@ export function isDelayElapsed(lastAtMs: number | undefined, delayMs: number, no
   if (!lastAtMs || delayMs <= 0) return true;
   return nowMs - lastAtMs >= delayMs;
 }
+
+/**
+ * True when `preventDuplicateSubmissions` should be enforced for this
+ * campaign (on by default, per CANONICAL_DEFAULT_SAFETY_CONFIG).
+ */
+export function isDuplicatePreventionEnabled(campaign: { preventDuplicateSubmissions?: boolean | null }): boolean {
+  return campaign.preventDuplicateSubmissions ?? CANONICAL_DEFAULT_SAFETY_CONFIG.preventDuplicateSubmissions;
+}
+
+interface RunnerDeliveredLogLike {
+  status?: string;
+  domain?: string;
+  url?: string;
+  website?: string;
+}
+
+interface RunnerCampaignLike {
+  id?: string;
+  logs?: RunnerDeliveredLogLike[];
+}
+
+/**
+ * Domains that already have a DELIVERED log in any OTHER campaign on
+ * this account. `preventDuplicateSubmissions` is meant to stop the
+ * account from contacting the same company twice, but the runner's
+ * existing per-lead dedupe only ever looked at the current campaign's
+ * own logs — a second campaign with an overlapping lead list could
+ * still re-send to a domain this account already delivered to.
+ */
+export function collectCrossCampaignDeliveredDomains(
+  allCampaigns: RunnerCampaignLike[],
+  currentCampaignId: string
+): Set<string> {
+  const domains = new Set<string>();
+  for (const campaign of allCampaigns) {
+    if (!campaign || campaign.id === currentCampaignId) continue;
+    const logs = Array.isArray(campaign.logs) ? campaign.logs : [];
+    for (const log of logs) {
+      if (String(log?.status || '').toUpperCase() !== 'DELIVERED') continue;
+      const raw = String(log?.domain || log?.url || log?.website || '');
+      const domain = raw.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').toLowerCase().trim();
+      if (domain && domain !== 'n/a') domains.add(domain);
+    }
+  }
+  return domains;
+}

@@ -47,7 +47,7 @@ import { generateCampaignPDFReport } from '@/lib/services/pdf-report-service';
 import { CreditWalletService } from '@/lib/services/credit-wallet-service';
 import { SendingProgressCard } from './SendingProgressCard';
 import { sendingDaysToWeekdays } from '@/lib/services/sending-estimate';
-import { resolveSubmissionDelayMs, resolveDailySubmissionLimit, countDeliveredToday, nextDayMidnightISO, isDelayElapsed } from '@/lib/services/campaign-runner-policy';
+import { resolveSubmissionDelayMs, resolveDailySubmissionLimit, countDeliveredToday, nextDayMidnightISO, isDelayElapsed, isDuplicatePreventionEnabled, collectCrossCampaignDeliveredDomains } from '@/lib/services/campaign-runner-policy';
 import { countDeliveredLast24h } from '@/lib/services/campaign-24h';
 import { splitPersonName } from '@/lib/lead-name';
 import { mergeLeadPersonalizationFields } from '@/lib/services/lead-personalization-fields';
@@ -655,7 +655,46 @@ export default function CampaignsPage() {
           // point: it covers editor launches and campaigns resumed
           // from this page alike.
           const skippableLeads = uncontactedLeads.filter((l: any) => !resolveLeadCompanyName(l));
-          const sendableLeads = uncontactedLeads.filter((l: any) => resolveLeadCompanyName(l));
+          const companyNamedLeads = uncontactedLeads.filter((l: any) => resolveLeadCompanyName(l));
+
+          // preventDuplicateSubmissions (on by default): the per-lead
+          // dedupe above only ever looked at THIS campaign's own logs,
+          // so a second campaign with an overlapping lead list could
+          // still re-send to a domain this account already delivered
+          // to. Skip those here too, with an honest SKIPPED log.
+          const duplicatePreventionOn = isDuplicatePreventionEnabled(rawCamp);
+          const crossCampaignDeliveredDomains = duplicatePreventionOn
+            ? collectCrossCampaignDeliveredDomains(userCamps, rawCamp.id)
+            : new Set<string>();
+          const alreadyDeliveredElsewhereLeads = duplicatePreventionOn
+            ? companyNamedLeads.filter((l: any) => crossCampaignDeliveredDomains.has(normalizeCanonicalDomain(resolveLeadWebsite(l))))
+            : [];
+          const sendableLeads = duplicatePreventionOn
+            ? companyNamedLeads.filter((l: any) => !crossCampaignDeliveredDomains.has(normalizeCanonicalDomain(resolveLeadWebsite(l))))
+            : companyNamedLeads;
+
+          if (alreadyDeliveredElsewhereLeads.length > 0) {
+            const dupLogs = alreadyDeliveredElsewhereLeads.map((l: any) => ({
+              leadId: l.id,
+              domain: resolveLeadWebsite(l) || 'N/A',
+              status: 'SKIPPED',
+              code: 'SKIPPED_DUPLICATE_DOMAIN - This company already received a delivered message from another campaign on this account, and Prevent Duplicate Submissions is on.',
+              time: safeFormatTime(new Date()),
+              timestamp: new Date().toISOString(),
+              companyName: resolveLeadCompanyName(l) || '',
+              successVerification: 'SKIPPED',
+            }));
+            const freshCampsForDup = readCampaignDrafts(localStorage);
+            const campToDup = freshCampsForDup.find((c: any) => c && c.id === rawCamp.id);
+            if (campToDup) {
+              campToDup.logs = [...dupLogs, ...(campToDup.logs || [])];
+              updateCampaignCanonicalMetrics(campToDup);
+              writeCampaignDrafts(localStorage, freshCampsForDup);
+              window.dispatchEvent(new CustomEvent('campaigns_updated'));
+              syncCampaignsFromStorage();
+            }
+          }
+
           if (skippableLeads.length > 0) {
             const skipLogs = skippableLeads.map((l: any) => ({
               leadId: l.id,

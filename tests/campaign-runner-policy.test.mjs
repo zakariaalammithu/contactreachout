@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { resolveSubmissionDelayMs, resolveDailySubmissionLimit, countDeliveredToday, nextDayMidnightISO, isDelayElapsed } from '../src/lib/services/campaign-runner-policy.ts';
+import { resolveSubmissionDelayMs, resolveDailySubmissionLimit, countDeliveredToday, nextDayMidnightISO, isDelayElapsed, isDuplicatePreventionEnabled, collectCrossCampaignDeliveredDomains } from '../src/lib/services/campaign-runner-policy.ts';
 
 describe('campaign runner policy (sequential pacing)', () => {
   it('uses the campaign delay, defaulting to 5s', () => {
@@ -38,5 +38,30 @@ describe('campaign runner policy (sequential pacing)', () => {
     expect(isDelayElapsed(90_000, 5000, 100_000)).toBe(true);
     expect(isDelayElapsed(98_000, 5000, 100_000)).toBe(false);
     expect(isDelayElapsed(98_000, 0, 100_000)).toBe(true);
+  });
+
+  it('defaults preventDuplicateSubmissions to on', () => {
+    expect(isDuplicatePreventionEnabled({})).toBe(true);
+    expect(isDuplicatePreventionEnabled({ preventDuplicateSubmissions: false })).toBe(false);
+    expect(isDuplicatePreventionEnabled({ preventDuplicateSubmissions: true })).toBe(true);
+  });
+
+  it('collects DELIVERED domains from other campaigns, excluding the current one', () => {
+    const campaigns = [
+      { id: 'camp-a', logs: [{ status: 'DELIVERED', domain: 'Acme.com' }, { status: 'FAILED', domain: 'other.com' }] },
+      { id: 'camp-b', logs: [{ status: 'DELIVERED', url: 'https://beta.io/contact' }] },
+      { id: 'camp-c', logs: [{ status: 'DELIVERED', domain: 'acme.com' }] },
+    ];
+    const domains = collectCrossCampaignDeliveredDomains(campaigns, 'camp-c');
+    expect(domains.has('acme.com')).toBe(true);
+    expect(domains.has('beta.io')).toBe(true);
+    expect(domains.has('other.com')).toBe(false);
+    expect(domains.size).toBe(2);
+  });
+
+  it('returns an empty set when there are no other campaigns or logs', () => {
+    expect(collectCrossCampaignDeliveredDomains([], 'camp-a').size).toBe(0);
+    expect(collectCrossCampaignDeliveredDomains([{ id: 'camp-a', logs: [] }], 'camp-a').size).toBe(0);
+    expect(collectCrossCampaignDeliveredDomains([{ id: 'camp-a' }], 'camp-b').size).toBe(0);
   });
 });
