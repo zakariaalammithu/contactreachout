@@ -701,9 +701,19 @@ export default function CampaignsPage() {
           // so a second campaign with an overlapping lead list could
           // still re-send to a domain this account already delivered
           // to. Skip those here too, with an honest SKIPPED log.
+          //
+          // Re-read campaign drafts fresh here instead of reusing the
+          // outer userCamps snapshot (taken once before this for loop
+          // started): campaigns in this loop are processed sequentially,
+          // so if an earlier campaign in THIS SAME tick just delivered to
+          // a domain, that write only ever reached localStorage — never
+          // the in-memory userCamps array still being iterated. Without
+          // this fresh read, the next campaign's duplicate check would be
+          // blind to a delivery that happened moments earlier in the same
+          // pass (2026-12-21 fix — see the Final Safety Audit, Finding 1).
           const duplicatePreventionOn = isDuplicatePreventionEnabled(rawCamp);
           const crossCampaignDeliveredDomains = duplicatePreventionOn
-            ? collectCrossCampaignDeliveredDomains(userCamps, rawCamp.id)
+            ? collectCrossCampaignDeliveredDomains(readCampaignDrafts(localStorage), rawCamp.id)
             : new Set<string>();
           const alreadyDeliveredElsewhereLeads = duplicatePreventionOn
             ? companyNamedLeads.filter((l: any) => crossCampaignDeliveredDomains.has(normalizeCanonicalDomain(resolveLeadWebsite(l))))
@@ -830,6 +840,37 @@ export default function CampaignsPage() {
               if (freshCamp && freshCamp.status !== 'running' && freshCamp.status !== 'active') return;
 
               const nextLead: any = sendableLeads[0];
+
+              // Last-moment duplicate check, as close to the real fetch as
+              // possible: sendableLeads was computed slightly earlier in
+              // this same campaign's pass, so re-verify against the same
+              // freshCamps read just taken above — this catches a delivery
+              // written by another campaign or another tab in that short
+              // window, which the earlier sendableLeads computation could
+              // not have seen (Final Safety Audit, Finding 1).
+              if (duplicatePreventionOn) {
+                const latestCrossCampaignDeliveredDomains = collectCrossCampaignDeliveredDomains(freshCamps, rawCamp.id);
+                const nextLeadDomain = normalizeCanonicalDomain(resolveLeadWebsite(nextLead));
+                if (nextLeadDomain && latestCrossCampaignDeliveredDomains.has(nextLeadDomain)) {
+                  if (freshCamp) {
+                    freshCamp.logs = [{
+                      leadId: nextLead.id,
+                      domain: resolveLeadWebsite(nextLead) || 'N/A',
+                      status: 'SKIPPED',
+                      code: 'SKIPPED_DUPLICATE_DOMAIN - This company was delivered a message from another campaign moments ago (same processing pass); skipped to avoid a second submission to the same website.',
+                      time: safeFormatTime(new Date()),
+                      timestamp: new Date().toISOString(),
+                      companyName: resolveLeadCompanyName(nextLead) || '',
+                      successVerification: 'SKIPPED',
+                    }, ...(freshCamp.logs || [])];
+                    updateCampaignCanonicalMetrics(freshCamp);
+                    writeCampaignDrafts(localStorage, freshCamps);
+                    window.dispatchEvent(new CustomEvent('campaigns_updated'));
+                    syncCampaignsFromStorage();
+                  }
+                  return;
+                }
+              }
               const template = {
                 id: 'tpl-default',
                 subjectTemplate: rawCamp.sequences?.[0]?.subject || 'Partnership Inquiry',
