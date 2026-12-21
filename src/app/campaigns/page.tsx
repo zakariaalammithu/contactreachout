@@ -47,7 +47,7 @@ import { generateCampaignPDFReport } from '@/lib/services/pdf-report-service';
 import { CreditWalletService } from '@/lib/services/credit-wallet-service';
 import { SendingProgressCard } from './SendingProgressCard';
 import { sendingDaysToWeekdays } from '@/lib/services/sending-estimate';
-import { resolveSubmissionDelayMs, resolveDailySubmissionLimit, countDeliveredToday, nextDayMidnightISO, isDelayElapsed, isDuplicatePreventionEnabled, collectCrossCampaignDeliveredDomains, countConsecutiveFailuresAtHead, resolvePauseAfterConsecutiveFailuresThreshold } from '@/lib/services/campaign-runner-policy';
+import { resolveSubmissionDelayMs, resolveDailySubmissionLimit, countDeliveredToday, nextDayMidnightISO, isDelayElapsed, isDuplicatePreventionEnabled, collectCrossCampaignDeliveredDomains, countConsecutiveFailuresAtHead, resolvePauseAfterConsecutiveFailuresThreshold, isStopOnSecurityChallengeEnabled, resolveRateLimitPerMinute, countAttemptsInLastMinute } from '@/lib/services/campaign-runner-policy';
 import { countDeliveredLast24h } from '@/lib/services/campaign-24h';
 import { splitPersonName } from '@/lib/lead-name';
 import { mergeLeadPersonalizationFields } from '@/lib/services/lead-personalization-fields';
@@ -729,6 +729,8 @@ export default function CampaignsPage() {
           const delayMs = resolveSubmissionDelayMs(rawCamp);
           const pauseFailureThreshold = resolvePauseAfterConsecutiveFailuresThreshold(rawCamp);
           const consecutiveFailures = pauseFailureThreshold > 0 ? countConsecutiveFailuresAtHead(logs) : 0;
+          const rateLimitPerMinute = resolveRateLimitPerMinute(rawCamp);
+          const isRateLimited = rateLimitPerMinute > 0 && countAttemptsInLastMinute(logs) >= rateLimitPerMinute;
 
           if (sendableLeads.length > 0) {
             if (pauseFailureThreshold > 0 && consecutiveFailures >= pauseFailureThreshold) {
@@ -769,9 +771,13 @@ export default function CampaignsPage() {
                 window.dispatchEvent(new CustomEvent('campaigns_updated'));
                 syncCampaignsFromStorage();
               }
-            } else if (!isDelayElapsed(lastSubmissionAtByCampaign.get(rawCamp.id), delayMs)) {
+            } else if (!isDelayElapsed(lastSubmissionAtByCampaign.get(rawCamp.id), delayMs) || isRateLimited) {
               // Configured delay has not elapsed since this campaign's
-              // last attempt; the 2s watchdog retries this pass later.
+              // last attempt, or rateLimitPerMinute's independent cap on
+              // attempts-per-60s is currently hit; the 2s watchdog
+              // retries this pass later in either case. No log entry —
+              // this is a short, self-clearing wait, unlike the daily
+              // limit above.
             } else {
               // Wrapped in a cross-tab lock: two tabs running this same
               // interval must never both read sendableLeads[0] for this
@@ -903,6 +909,13 @@ export default function CampaignsPage() {
                           ];
                         } else {
                           campToUpdate.logs = [data.telemetry, ...(campToUpdate.logs || [])];
+                          // stopOnSecurityChallenge: a CAPTCHA/anti-bot
+                          // hold must never be retried automatically or
+                          // bypassed — pause so a human reviews it,
+                          // rather than silently grinding on.
+                          if (data.telemetry.isCaptchaChallenge && isStopOnSecurityChallengeEnabled(rawCamp)) {
+                            campToUpdate.status = 'paused';
+                          }
                         }
                         updateCampaignCanonicalMetrics(campToUpdate);
                       }

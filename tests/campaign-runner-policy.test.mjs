@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { resolveSubmissionDelayMs, resolveDailySubmissionLimit, countDeliveredToday, nextDayMidnightISO, isDelayElapsed, isDuplicatePreventionEnabled, collectCrossCampaignDeliveredDomains, countConsecutiveFailuresAtHead, resolvePauseAfterConsecutiveFailuresThreshold } from '../src/lib/services/campaign-runner-policy.ts';
+import { resolveSubmissionDelayMs, resolveDailySubmissionLimit, countDeliveredToday, nextDayMidnightISO, isDelayElapsed, isDuplicatePreventionEnabled, collectCrossCampaignDeliveredDomains, countConsecutiveFailuresAtHead, resolvePauseAfterConsecutiveFailuresThreshold, isStopOnSecurityChallengeEnabled, resolveRateLimitPerMinute, countAttemptsInLastMinute } from '../src/lib/services/campaign-runner-policy.ts';
 
 describe('campaign runner policy (sequential pacing)', () => {
   it('uses the campaign delay, defaulting to 5s', () => {
@@ -88,5 +88,29 @@ describe('campaign runner policy (sequential pacing)', () => {
     expect(resolvePauseAfterConsecutiveFailuresThreshold({ pauseAfterConsecutiveFailures: 10 })).toBe(10);
     expect(resolvePauseAfterConsecutiveFailuresThreshold({ pauseAfterConsecutiveFailures: 0 })).toBe(0);
     expect(resolvePauseAfterConsecutiveFailuresThreshold({ pauseAfterConsecutiveFailures: -1 })).toBe(0);
+  });
+
+  it('defaults stopOnSecurityChallenge to on', () => {
+    expect(isStopOnSecurityChallengeEnabled({})).toBe(true);
+    expect(isStopOnSecurityChallengeEnabled({ stopOnSecurityChallenge: false })).toBe(false);
+  });
+
+  it('resolves the configured rate limit, defaulting to 10, disabled at 0', () => {
+    expect(resolveRateLimitPerMinute({})).toBe(10);
+    expect(resolveRateLimitPerMinute({ rateLimitPerMinute: 3 })).toBe(3);
+    expect(resolveRateLimitPerMinute({ rateLimitPerMinute: 0 })).toBe(0);
+    expect(resolveRateLimitPerMinute({ rateLimitPerMinute: -5 })).toBe(0);
+  });
+
+  it('counts real attempts in the last 60s, excluding SCHEDULED and SKIPPED', () => {
+    const now = new Date(2026, 9, 29, 14, 0, 0);
+    const logs = [
+      { status: 'DELIVERED', timestamp: new Date(2026, 9, 29, 13, 59, 50).toISOString() },
+      { status: 'FAILED', timestamp: new Date(2026, 9, 29, 13, 59, 30).toISOString() },
+      { status: 'SCHEDULED', timestamp: new Date(2026, 9, 29, 13, 59, 55).toISOString() },
+      { status: 'SKIPPED', timestamp: new Date(2026, 9, 29, 13, 59, 55).toISOString() },
+      { status: 'REVIEW', timestamp: new Date(2026, 9, 29, 13, 58, 0).toISOString() }, // > 60s ago
+    ];
+    expect(countAttemptsInLastMinute(logs, now)).toBe(2);
   });
 });

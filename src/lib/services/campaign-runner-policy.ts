@@ -61,6 +61,40 @@ export function isDuplicatePreventionEnabled(campaign: { preventDuplicateSubmiss
   return campaign.preventDuplicateSubmissions ?? CANONICAL_DEFAULT_SAFETY_CONFIG.preventDuplicateSubmissions;
 }
 
+/**
+ * True when `stopOnSecurityChallenge` should be enforced for this
+ * campaign (on by default, per CANONICAL_DEFAULT_SAFETY_CONFIG).
+ */
+export function isStopOnSecurityChallengeEnabled(campaign: { stopOnSecurityChallenge?: boolean | null }): boolean {
+  return campaign.stopOnSecurityChallenge ?? CANONICAL_DEFAULT_SAFETY_CONFIG.stopOnSecurityChallenge;
+}
+
+/** 0 or a non-finite value disables the per-minute rate limit (never triggers). */
+export function resolveRateLimitPerMinute(campaign: { rateLimitPerMinute?: number | null }): number {
+  const raw = Number(campaign.rateLimitPerMinute ?? CANONICAL_DEFAULT_SAFETY_CONFIG.rateLimitPerMinute);
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+}
+
+/**
+ * Counts actual outreach attempts (any outcome — DELIVERED, FAILED,
+ * REVIEW, etc.) logged within the last 60 seconds. SCHEDULED (deferred,
+ * never attempted) and SKIPPED (never sent) logs are excluded — rate
+ * limiting counts real requests to the pipeline, not entries that
+ * represent no network activity at all.
+ */
+export function countAttemptsInLastMinute(logs: RunnerLogLike[], now = new Date()): number {
+  const nowMs = now.getTime();
+  const cutoffMs = nowMs - 60_000;
+  let count = 0;
+  for (const log of Array.isArray(logs) ? logs : []) {
+    const status = String(log?.status || '').toUpperCase();
+    if (status === 'SCHEDULED' || status === 'SKIPPED') continue;
+    const ts = log?.timestamp ? new Date(log.timestamp).getTime() : NaN;
+    if (!Number.isNaN(ts) && ts >= cutoffMs && ts <= nowMs) count += 1;
+  }
+  return count;
+}
+
 interface RunnerDeliveredLogLike {
   status?: string;
   domain?: string;

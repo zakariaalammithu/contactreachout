@@ -396,6 +396,12 @@ export async function POST(req: NextRequest) {
       leadId: lead.id,
       companyName: lead.company_name,
       domain: lead.website.replace(/^https?:\/\//, '').split('/')[0],
+      // REVIEW is a generic bucket (CAPTCHA, duplicate-submission hold,
+      // or uncertain field mapping all land here) — surface the specific
+      // CAPTCHA/anti-bot case separately so the client can honor
+      // stopOnSecurityChallenge without text-matching the diagnostic
+      // message, which stopOnSecurityChallenge previously had no way to do.
+      isCaptchaChallenge: result.finalStatus === 'CAPTCHA_DETECTED' ? true : undefined,
       // Keep the target domain separately, but never imply that a contact page
       // was reached when navigation stopped at discovery.
       url: isNavigationFailure ? 'NOT_CHECKED' : (result.discovery?.contactPageUrl || lead.website),
