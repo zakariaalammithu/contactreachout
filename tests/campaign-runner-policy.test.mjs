@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { resolveSubmissionDelayMs, resolveDailySubmissionLimit, countDeliveredToday, nextDayMidnightISO, isDelayElapsed, isDuplicatePreventionEnabled, collectCrossCampaignDeliveredDomains } from '../src/lib/services/campaign-runner-policy.ts';
+import { resolveSubmissionDelayMs, resolveDailySubmissionLimit, countDeliveredToday, nextDayMidnightISO, isDelayElapsed, isDuplicatePreventionEnabled, collectCrossCampaignDeliveredDomains, countConsecutiveFailuresAtHead, resolvePauseAfterConsecutiveFailuresThreshold } from '../src/lib/services/campaign-runner-policy.ts';
 
 describe('campaign runner policy (sequential pacing)', () => {
   it('uses the campaign delay, defaulting to 5s', () => {
@@ -63,5 +63,30 @@ describe('campaign runner policy (sequential pacing)', () => {
     expect(collectCrossCampaignDeliveredDomains([], 'camp-a').size).toBe(0);
     expect(collectCrossCampaignDeliveredDomains([{ id: 'camp-a', logs: [] }], 'camp-a').size).toBe(0);
     expect(collectCrossCampaignDeliveredDomains([{ id: 'camp-a' }], 'camp-b').size).toBe(0);
+  });
+
+  it('counts consecutive failures at the head of the (newest-first) log list', () => {
+    const logs = [
+      { status: 'FAILED' },
+      { status: 'NO-FORM' },
+      { status: 'UNREACHABLE' },
+      { status: 'DELIVERED' },
+      { status: 'FAILED' },
+    ];
+    expect(countConsecutiveFailuresAtHead(logs)).toBe(3);
+  });
+
+  it('stops counting at the first non-failure outcome, including REVIEW/BLOCKED/SKIPPED', () => {
+    expect(countConsecutiveFailuresAtHead([{ status: 'REVIEW' }, { status: 'FAILED' }])).toBe(0);
+    expect(countConsecutiveFailuresAtHead([{ status: 'BLOCKED_NO_CREDITS' }, { status: 'FAILED' }])).toBe(0);
+    expect(countConsecutiveFailuresAtHead([{ status: 'SKIPPED' }, { status: 'FAILED' }])).toBe(0);
+    expect(countConsecutiveFailuresAtHead([])).toBe(0);
+  });
+
+  it('resolves the configured pause threshold, defaulting to 5, disabled at 0', () => {
+    expect(resolvePauseAfterConsecutiveFailuresThreshold({})).toBe(5);
+    expect(resolvePauseAfterConsecutiveFailuresThreshold({ pauseAfterConsecutiveFailures: 10 })).toBe(10);
+    expect(resolvePauseAfterConsecutiveFailuresThreshold({ pauseAfterConsecutiveFailures: 0 })).toBe(0);
+    expect(resolvePauseAfterConsecutiveFailuresThreshold({ pauseAfterConsecutiveFailures: -1 })).toBe(0);
   });
 });

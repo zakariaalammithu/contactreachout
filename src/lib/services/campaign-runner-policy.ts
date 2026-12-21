@@ -74,6 +74,45 @@ interface RunnerCampaignLike {
 }
 
 /**
+ * Terminal outcomes that count as a genuine send failure for
+ * pauseAfterConsecutiveFailures. Deliberately excludes REVIEW/CAPTCHA
+ * (queued for a human, not a failure), BLOCKED* (credits/subscription,
+ * already paused through a different path) and SKIPPED (never sent).
+ */
+const FAILURE_LOG_STATUSES = new Set([
+  'FAILED',
+  'SUBMIT_FAILED',
+  'NO-FORM',
+  'NO_FORM',
+  'NO_CONTACT_PAGE',
+  'EXECUTION_ERROR',
+  'UNREACHABLE',
+  'WORKER_UNAVAILABLE',
+]);
+
+/**
+ * Counts consecutive failure-type outcomes at the head of a campaign's
+ * log list (logs are stored newest-first), stopping at the first
+ * non-failure outcome. Used to enforce pauseAfterConsecutiveFailures,
+ * which previously had no effect: nothing in the runner ever read it.
+ */
+export function countConsecutiveFailuresAtHead(logs: Array<{ status?: string }>): number {
+  let count = 0;
+  for (const log of Array.isArray(logs) ? logs : []) {
+    const status = String(log?.status || '').toUpperCase();
+    if (!FAILURE_LOG_STATUSES.has(status)) break;
+    count += 1;
+  }
+  return count;
+}
+
+/** 0 or a non-finite value disables the auto-pause (never triggers). */
+export function resolvePauseAfterConsecutiveFailuresThreshold(campaign: { pauseAfterConsecutiveFailures?: number | null }): number {
+  const raw = Number(campaign.pauseAfterConsecutiveFailures ?? CANONICAL_DEFAULT_SAFETY_CONFIG.pauseAfterConsecutiveFailures);
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+}
+
+/**
  * Domains that already have a DELIVERED log in any OTHER campaign on
  * this account. `preventDuplicateSubmissions` is meant to stop the
  * account from contacting the same company twice, but the runner's

@@ -47,7 +47,7 @@ import { generateCampaignPDFReport } from '@/lib/services/pdf-report-service';
 import { CreditWalletService } from '@/lib/services/credit-wallet-service';
 import { SendingProgressCard } from './SendingProgressCard';
 import { sendingDaysToWeekdays } from '@/lib/services/sending-estimate';
-import { resolveSubmissionDelayMs, resolveDailySubmissionLimit, countDeliveredToday, nextDayMidnightISO, isDelayElapsed, isDuplicatePreventionEnabled, collectCrossCampaignDeliveredDomains } from '@/lib/services/campaign-runner-policy';
+import { resolveSubmissionDelayMs, resolveDailySubmissionLimit, countDeliveredToday, nextDayMidnightISO, isDelayElapsed, isDuplicatePreventionEnabled, collectCrossCampaignDeliveredDomains, countConsecutiveFailuresAtHead, resolvePauseAfterConsecutiveFailuresThreshold } from '@/lib/services/campaign-runner-policy';
 import { countDeliveredLast24h } from '@/lib/services/campaign-24h';
 import { splitPersonName } from '@/lib/lead-name';
 import { mergeLeadPersonalizationFields } from '@/lib/services/lead-personalization-fields';
@@ -726,9 +726,24 @@ export default function CampaignsPage() {
           const deliveredToday = countDeliveredToday(logs);
           const dailyLimit = resolveDailySubmissionLimit(rawCamp);
           const delayMs = resolveSubmissionDelayMs(rawCamp);
+          const pauseFailureThreshold = resolvePauseAfterConsecutiveFailuresThreshold(rawCamp);
+          const consecutiveFailures = pauseFailureThreshold > 0 ? countConsecutiveFailuresAtHead(logs) : 0;
 
           if (sendableLeads.length > 0) {
-            if (deliveredToday >= dailyLimit) {
+            if (pauseFailureThreshold > 0 && consecutiveFailures >= pauseFailureThreshold) {
+              // pauseAfterConsecutiveFailures: stop sending (leads stay
+              // untouched, ready to resume) instead of grinding through
+              // the rest of the list against what is likely a broken
+              // target site, a dead template, or an outage.
+              const freshCampsForPause = readCampaignDrafts(localStorage);
+              const campToPause = freshCampsForPause.find((c: any) => c && c.id === rawCamp.id);
+              if (campToPause && (campToPause.status === 'running' || campToPause.status === 'active')) {
+                campToPause.status = 'paused';
+                writeCampaignDrafts(localStorage, freshCampsForPause);
+                window.dispatchEvent(new CustomEvent('campaigns_updated'));
+                syncCampaignsFromStorage();
+              }
+            } else if (deliveredToday >= dailyLimit) {
               // Daily limit reached: defer every remaining lead to
               // tomorrow 00:00 (SCHEDULED logs are non-terminal, so the
               // leads resume automatically and are not lost).
