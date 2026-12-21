@@ -51,6 +51,7 @@ import { resolveSubmissionDelayMs, resolveDailySubmissionLimit, countDeliveredTo
 import { countDeliveredLast24h } from '@/lib/services/campaign-24h';
 import { splitPersonName } from '@/lib/lead-name';
 import { mergeLeadPersonalizationFields } from '@/lib/services/lead-personalization-fields';
+import { withCampaignSendLock } from '@/lib/services/campaign-tab-lock';
 import { classifyFailure } from '@/lib/services/failure-reason';
 import { getCanonicalCampaignCounts, normalizeCanonicalDomain } from '@/lib/services/campaign-counts';
 import { resolveLeadCompanyName } from '@/lib/services/lead-company';
@@ -772,11 +773,17 @@ export default function CampaignsPage() {
               // Configured delay has not elapsed since this campaign's
               // last attempt; the 2s watchdog retries this pass later.
             } else {
+              // Wrapped in a cross-tab lock: two tabs running this same
+              // interval must never both read sendableLeads[0] for this
+              // campaign and submit it twice. A tab that cannot acquire
+              // the lock skips this campaign for this tick — the 2s
+              // watchdog retries on the next tick, so nothing is lost.
+              await withCampaignSendLock(rawCamp.id, async () => {
               // Fresh pause check: a pause clicked mid-pass must stop
               // the very next lead, not just the next pass.
               const freshCamps = readCampaignDrafts(localStorage);
               const freshCamp = freshCamps.find((c: any) => c && c.id === rawCamp.id);
-              if (freshCamp && freshCamp.status !== 'running' && freshCamp.status !== 'active') continue;
+              if (freshCamp && freshCamp.status !== 'running' && freshCamp.status !== 'active') return;
 
               const nextLead: any = sendableLeads[0];
               const template = {
@@ -962,6 +969,7 @@ export default function CampaignsPage() {
                   void processActiveCampaigns();
                 }, 50);
               }
+              });
             }
           } else if (leads.length > 0) {
             const allDone = leads.every((l: any) => isLeadProcessed(l));
