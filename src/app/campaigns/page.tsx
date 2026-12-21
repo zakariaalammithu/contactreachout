@@ -648,6 +648,44 @@ export default function CampaignsPage() {
           // made per-lead outcomes hard to attribute.
           const uncontactedLeads = leads.filter((l: any) => !isLeadProcessed(l) && !isLeadDeferred(l) && !isLeadInFlight(l));
 
+          // isLeadProcessed() above already blocks a second lead at a
+          // domain this campaign already logged a terminal outcome for
+          // (processedLeadWebsites) — correct, since sending to it again
+          // would be a duplicate submission. But that block was silent:
+          // the lead just vanished from the list with no log entry, so
+          // a different contact at the same domain (now legitimately
+          // possible to import, see lead-dedupe.ts) looked unexplained.
+          // Make it visible with the same SKIPPED pattern used below for
+          // cross-campaign duplicates, without changing what gets sent.
+          const withinCampaignDuplicateLeads = leads.filter((l: any) => {
+            if (!l || typeof l !== 'object') return false;
+            if (l.id && processedLeadIds.has(String(l.id).trim())) return false;
+            if (isLeadDeferred(l) || isLeadInFlight(l)) return false;
+            const web = normalizeCanonicalDomain(resolveLeadWebsite(l));
+            return Boolean(web) && processedLeadWebsites.has(web);
+          });
+          if (withinCampaignDuplicateLeads.length > 0) {
+            const dupLogs = withinCampaignDuplicateLeads.map((l: any) => ({
+              leadId: l.id,
+              domain: resolveLeadWebsite(l) || 'N/A',
+              status: 'SKIPPED',
+              code: 'SKIPPED_DUPLICATE_DOMAIN - Another lead at this domain was already contacted in this campaign; skipped to avoid a second submission to the same website.',
+              time: safeFormatTime(new Date()),
+              timestamp: new Date().toISOString(),
+              companyName: resolveLeadCompanyName(l) || '',
+              successVerification: 'SKIPPED',
+            }));
+            const freshCampsForWithinDup = readCampaignDrafts(localStorage);
+            const campToWithinDup = freshCampsForWithinDup.find((c: any) => c && c.id === rawCamp.id);
+            if (campToWithinDup) {
+              campToWithinDup.logs = [...dupLogs, ...(campToWithinDup.logs || [])];
+              updateCampaignCanonicalMetrics(campToWithinDup);
+              writeCampaignDrafts(localStorage, freshCampsForWithinDup);
+              window.dispatchEvent(new CustomEvent('campaigns_updated'));
+              syncCampaignsFromStorage();
+            }
+          }
+
           // Leads without a Company Name can never send — the process
           // route requires company_name for every lead. Skip them here
           // with an honest SKIPPED log (never a 400 FAILED, never a
