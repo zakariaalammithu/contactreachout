@@ -45,6 +45,7 @@ import {
   validateRequiredImportMappings,
 } from '@/lib/services/import-service';
 import { SAMPLE_DATASETS, downloadSampleCsv } from '@/lib/services/sample-templates';
+import { getExistingLeadDomains } from '@/lib/services/lead-dedupe';
 
 interface CustomColumnDef {
   id: string;
@@ -327,8 +328,12 @@ export default function ImportLeadsPage() {
     setIsImporting(true);
 
     try {
-      // 1. Process & sanitize raw rows with column mapping
-      let result = processImportRows(allRawRows, mapping);
+      // 1. Process & sanitize raw rows with column mapping. Dedupe
+      // against domains already saved from a previous import, not just
+      // within this file — otherwise re-importing the same list (or an
+      // overlapping one) silently doubled the lead count.
+      const existingDomains = typeof window !== 'undefined' ? getExistingLeadDomains(localStorage) : new Set<string>();
+      let result = processImportRows(allRawRows, mapping, existingDomains);
 
       // 2. Apply Ingestion Filters
       let filteredValid = result.validLeads;

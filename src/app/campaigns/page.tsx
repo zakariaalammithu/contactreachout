@@ -50,6 +50,7 @@ import { sendingDaysToWeekdays } from '@/lib/services/sending-estimate';
 import { resolveSubmissionDelayMs, resolveDailySubmissionLimit, countDeliveredToday, nextDayMidnightISO, isDelayElapsed } from '@/lib/services/campaign-runner-policy';
 import { countDeliveredLast24h } from '@/lib/services/campaign-24h';
 import { splitPersonName } from '@/lib/lead-name';
+import { mergeLeadPersonalizationFields } from '@/lib/services/lead-personalization-fields';
 import { classifyFailure } from '@/lib/services/failure-reason';
 import { getCanonicalCampaignCounts, normalizeCanonicalDomain } from '@/lib/services/campaign-counts';
 import { resolveLeadCompanyName } from '@/lib/services/lead-company';
@@ -761,9 +762,19 @@ export default function CampaignsPage() {
                       email: nextLead.email || '',
                       phone: nextLead.phone || '',
                       whatsApp: nextLead.whatsApp || nextLead.whatsapp || '',
-                      custom_fields: nextLead.custom_fields || nextLead.customFields || {},
+                      industry: nextLead.industry || '',
+                      state: nextLead.state || '',
                       country: nextLead.country || '',
                       city: nextLead.city || '',
+                      // Imported leads carry title, both LinkedIn URLs and
+                      // the 4 AI personalization columns as first-class
+                      // fields (import-service.ts NormalizedLead), not
+                      // inside custom_fields. The orchestrator's
+                      // leadContext only forwards custom_fields to the
+                      // template engine, so merge them in here — without
+                      // this, {{pitch}}/{{cta}}/{{personalizedOpeningLine}}
+                      // etc. always rendered blank.
+                      custom_fields: mergeLeadPersonalizationFields(nextLead),
                     },
                     template,
                     options: {
