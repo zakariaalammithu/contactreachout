@@ -191,6 +191,38 @@ http.createServer(async (req, res) => {
           if (revealedWithFields.length > 0) { withFields = revealedWithFields; popupRevealed = true; break; }
         }
       }
+      if (withFields.length === 0 && !popupRevealed) {
+        // Last resort: some site builders/SPAs only expose the contact
+        // form through a real in-page navigation from this page (e.g. a
+        // "Contact" nav link), and return a bare/broken response when
+        // that exact contact URL is requested directly — there is no
+        // app to hydrate there at all, only client-side routing reaches
+        // it. Follow one same-origin contact-looking link, as a real
+        // visitor would, then look again. Harmless even when the
+        // orchestrator also tries that URL as its own candidate.
+        const clickedContactLink = await page.evaluate(() => {
+          const pattern = /contact|get in touch|reach us|enquir|inquir/i;
+          const links = Array.from(document.querySelectorAll('a[href]'));
+          for (const a of links) {
+            const href = (a.getAttribute('href') || '').trim();
+            const lower = href.toLowerCase();
+            if (!href || lower.startsWith('#') || lower.startsWith('javascript:') || lower.startsWith('mailto:') || lower.startsWith('tel:')) continue;
+            let url;
+            try { url = new URL(href, window.location.href); } catch { continue; }
+            if (url.origin !== window.location.origin) continue;
+            const text = (a.textContent || '').trim();
+            if (pattern.test(text) || pattern.test(url.pathname)) { a.click(); return true; }
+          }
+          return false;
+        }).catch(() => false);
+        if (clickedContactLink) {
+          await page.waitForTimeout(1000).catch(() => {});
+          await page.waitForSelector('form', { timeout: 2_000 }).catch(() => {});
+          const revealed = await extractForms().catch(() => []);
+          const revealedWithFields = revealed.filter((f) => f.fields.length > 0);
+          if (revealedWithFields.length > 0) withFields = revealedWithFields;
+        }
+      }
       return send(res, 200, { status: withFields.length > 0 ? 'DETECTED' : 'NOT_FOUND', hasForm: withFields.length > 0, forms: withFields, contactLinks, popupRevealed, finalUrl: page.url() });
     } catch (error) {
       return send(res, 200, { status: 'NAVIGATION_FAILED', hasForm: false, forms: [], errorMessage: error instanceof Error ? error.message : 'Worker failure' });
