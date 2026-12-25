@@ -33,16 +33,18 @@ http.createServer(async (req, res) => {
       browser = await chromium.launch({ headless: true });
       const page = await browser.newPage();
       const gotoResponse = await page.goto(job.url, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
-      // A missing path (404) cannot host a form: return at once instead
-      // of waiting out the hydration window for every dead candidate.
-      if (gotoResponse && gotoResponse.status() >= 400) {
-        return send(res, 200, { status: 'NOT_FOUND', hasForm: false, forms: [], finalUrl: page.url() });
-      }
+      // A missing path (404) usually cannot host a form, but some site
+      // builders/SPAs return a 4xx status on every path while still
+      // rendering a real page (and a real form) client-side. Give a 4xx
+      // response a short hydration window instead of trusting the status
+      // code alone: a genuinely dead path still returns fast, while a
+      // client-rendered one gets a real chance to show its form.
+      const badStatus = Boolean(gotoResponse && gotoResponse.status() >= 400);
       // Let client-rendered (JS) forms hydrate before extracting: static
       // HTML alone cannot see them, which is exactly why this endpoint
       // exists (the app's fetch-based detection cannot).
-      await page.waitForSelector('form', { timeout: 3_000 }).catch(() => {});
-      await page.waitForTimeout(1200);
+      await page.waitForSelector('form', { timeout: badStatus ? 1_500 : 3_000 }).catch(() => {});
+      if (!badStatus) await page.waitForTimeout(1200);
       // 504 fix: CAPTCHA check on VISIBLE text only (title + rendered
       // body text), not full HTML. Script tags on ordinary WordPress /
       // WPForms pages mention recaptcha/turnstile without any visible
