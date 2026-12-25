@@ -44,6 +44,7 @@ import {
 import { Button } from '@/components/ui/Button';
 import { generateNextUniqueCampaignName } from '@/lib/utils';
 import { generateCampaignPDFReport } from '@/lib/services/pdf-report-service';
+import { downloadCampaignExcelReport } from '@/lib/services/campaign-report-excel';
 import { CreditWalletService } from '@/lib/services/credit-wallet-service';
 import { SendingProgressCard } from './SendingProgressCard';
 import { sendingDaysToWeekdays } from '@/lib/services/sending-estimate';
@@ -1417,6 +1418,19 @@ export default function CampaignsPage() {
     document.body.removeChild(link);
   };
 
+  // Export Single Campaign Professional Excel Report (Summary + Results sheets)
+  const handleExportSingleCampaignExcel = (camp: CampaignItem) => {
+    if (!camp || !isActionAuthorized(camp.id)) {
+      alert('Unauthorized: You do not have permission to export telemetry for this campaign.');
+      return;
+    }
+    const auditLogs = getCampaignAuditLogs(camp);
+    downloadCampaignExcelReport(camp, auditLogs).catch((error) => {
+      console.error('Excel report export failed:', error);
+      alert('Excel report could not be generated. Please try the CSV export.');
+    });
+  };
+
   // Export Single Campaign PDF Report
   const handleExportSingleCampaignPDF = (camp: CampaignItem) => {
     if (!camp || !isActionAuthorized(camp.id)) {
@@ -1459,6 +1473,7 @@ export default function CampaignsPage() {
         c.status,
         c.prospects,
         delivered,
+        dryRun,
         failed,
         noPage,
         captcha,
@@ -2569,6 +2584,15 @@ export default function CampaignsPage() {
                 </button>
                 <button
                   type="button"
+                  onClick={() => handleExportSingleCampaignExcel(selectedReportCamp)}
+                  className="flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 text-xs font-bold shadow-xs transition-colors cursor-pointer"
+                  title="Download Professional Excel Report (Summary + Results)"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>Download Excel</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => handleExportSingleCampaignCSV(selectedReportCamp)}
                   className="flex items-center gap-1.5 rounded-xl border border-emerald-800 bg-emerald-950 hover:bg-emerald-900 px-3 py-1.5 text-xs font-bold text-emerald-300 transition-colors cursor-pointer"
                   title="Download CSV Report"
@@ -3071,6 +3095,14 @@ export default function CampaignsPage() {
             {/* Modal Footer Actions */}
             <div className="flex items-center justify-between pt-3 border-t border-zinc-800 shrink-0">
               <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleExportSingleCampaignExcel(selectedReportCamp)}
+                  className="flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 text-xs font-bold shadow-2xs transition-colors cursor-pointer"
+                >
+                  <Download className="h-4 w-4" />
+                  <span>Download Report Excel</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => handleExportSingleCampaignCSV(selectedReportCamp)}

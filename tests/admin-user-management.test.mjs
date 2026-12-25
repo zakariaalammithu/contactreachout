@@ -263,13 +263,21 @@ describe('applySubscriptionDates', () => {
   }
 
   it('extends 30 days from the current expiry', async () => {
-    seedRow();
+    // Seed an expiry still in the future (relative to today) so the
+    // expectation does not rot once the calendar passes a fixed date:
+    // extending an already-expired subscription counts from now instead.
+    const expiry = new Date();
+    expiry.setUTCDate(expiry.getUTCDate() + 10);
+    expiry.setUTCHours(0, 0, 0, 0);
+    const expected = new Date(expiry);
+    expected.setUTCDate(expected.getUTCDate() + 30);
+    seedRow({ current_period_end: expiry.toISOString() });
     const result = await applySubscriptionDates({
       ...ACTOR, targetEmail: TARGET, action: 'extend', extendDays: 30,
       reason: 'extend test', requestId: '88888888-8888-4888-8888-888888888888',
     });
     expect(result.ok).toBe(true);
-    expect(result.subscription?.currentPeriodEnd).toBe('2027-01-01T00:00:00.000Z');
+    expect(result.subscription?.currentPeriodEnd).toBe(expected.toISOString());
     expect(result.subscription?.status).toBe('active');
   });
 
