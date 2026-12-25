@@ -2303,24 +2303,28 @@ export default function CampaignsPage() {
                     </span>
                   </div>
 
-                  {/* Col 10: ACTIONS (Toggle Switch + Edit + Analytics + Vertical Three-Dot Action Menu) */}
+                  {/* Col 10: ACTIONS (Resume/Pause Button + Edit + Analytics + Vertical Three-Dot Action Menu) */}
                   <div className="col-span-2 flex items-center justify-center gap-1.5 relative" onClick={(e) => e.stopPropagation()}>
-                    {/* Active / Paused Toggle Switch */}
-                    <button
-                      onClick={(e) => toggleCampaignStatus(camp.id, e)}
-                      aria-pressed={camp.status === 'active'}
-                      aria-label={camp.status === 'active' ? 'Pause campaign' : 'Activate campaign'}
-                      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                        camp.status === 'active' ? 'bg-[#2563EB]' : 'bg-zinc-700'
-                      }`}
-                      title={camp.status === 'active' ? 'Click to Pause' : 'Click to Activate'}
-                    >
-                      <span
-                        className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-zinc-950 shadow ring-0 transition duration-200 ease-in-out ${
-                          camp.status === 'active' ? 'translate-x-4' : 'translate-x-0'
-                        }`}
-                      />
-                    </button>
+                    {/* Resume / Pause Button (labeled, not an ambiguous toggle) */}
+                    {(() => {
+                      const label = camp.status === 'active' ? 'Pause' : camp.status === 'paused' ? 'Resume' : 'Start';
+                      return (
+                        <button
+                          onClick={(e) => toggleCampaignStatus(camp.id, e)}
+                          aria-pressed={camp.status === 'active'}
+                          aria-label={camp.status === 'active' ? 'Pause campaign' : `${label} campaign`}
+                          className={`inline-flex items-center gap-1 shrink-0 cursor-pointer rounded-full px-2.5 py-1 text-[10px] font-extrabold uppercase tracking-wide transition-colors duration-150 focus:outline-none ${
+                            camp.status === 'active'
+                              ? 'bg-zinc-800 text-zinc-200 hover:bg-zinc-700'
+                              : 'bg-[#2563EB] text-white hover:bg-blue-600'
+                          }`}
+                          title={camp.status === 'active' ? 'Pause this campaign' : `${label} this campaign`}
+                        >
+                          {camp.status === 'active' ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+                          {label}
+                        </button>
+                      );
+                    })()}
 
                     {/* Edit Campaign Icon Button */}
                     <button
